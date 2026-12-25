@@ -57,6 +57,7 @@ function buildMeasurementExposes() {
                 .text(`${prefix}_name`, exposesLib.access.STATE_SET)
                 .withLabel(`${label} name`)
                 .withDescription(`Scale person ${person} name`)
+                .withHomeAssistant({icon: 'mdi:card-account-details-outline'})
                 .withCategory('config'),
         );
         list.push(
@@ -64,7 +65,11 @@ function buildMeasurementExposes() {
                 .text(`${prefix}_timestamp`, state)
                 .withLabel(`${label} last measurement`)
                 .withDescription(`Last measurement timestamp for ${label}`)
-                .withHomeAssistant({deviceClass: 'timestamp', name: `${label} last measurement`}),
+                .withHomeAssistant({
+                    deviceClass: 'timestamp',
+                    name: `${label} last measurement`,
+                    icon: 'mdi:calendar-clock-outline',
+                }),
         );
         list.push(
             exposesLib.presets
@@ -72,7 +77,11 @@ function buildMeasurementExposes() {
                 .withLabel(`${label} weight`)
                 .withDescription(`Weight for ${label}`)
                 .withUnit('kg')
-                .withHomeAssistant({deviceClass: 'weight', name: `${label} weight`})
+                .withHomeAssistant({
+                    deviceClass: 'weight',
+                    name: `${label} weight`,
+                    icon: 'mdi:scale-bathroom',
+                })
                 .withValueMin(0)
                 .withValueMax(655.35)
                 .withValueStep(0.01),
@@ -82,7 +91,8 @@ function buildMeasurementExposes() {
                 .numeric(`${prefix}_calories`, state)
                 .withLabel(`${label} calories`)
                 .withDescription(`Calories for ${label}`)
-                .withUnit('kcal'),
+                .withUnit('kcal')
+                .withHomeAssistant({icon: 'mdi:fire'}),
         );
         list.push(
             exposesLib.presets
@@ -90,7 +100,8 @@ function buildMeasurementExposes() {
                 .withLabel(`${label} fat`)
                 .withDescription(`Body fat percentage for ${label}`)
                 .withUnit('%')
-                .withValueStep(0.1),
+                .withValueStep(0.1)
+                .withHomeAssistant({icon: 'mdi:tape-measure'}),
         );
         list.push(
             exposesLib.presets
@@ -98,7 +109,8 @@ function buildMeasurementExposes() {
                 .withLabel(`${label} water`)
                 .withDescription(`Body water percentage for ${label}`)
                 .withUnit('%')
-                .withValueStep(0.1),
+                .withValueStep(0.1)
+                .withHomeAssistant({icon: 'mdi:water-opacity'}),
         );
         list.push(
             exposesLib.presets
@@ -106,7 +118,8 @@ function buildMeasurementExposes() {
                 .withLabel(`${label} muscle`)
                 .withDescription(`Muscle percentage for ${label}`)
                 .withUnit('%')
-                .withValueStep(0.1),
+                .withValueStep(0.1)
+                .withHomeAssistant({icon: 'mdi:weight-lifter'}),
         );
         list.push(
             exposesLib.presets
@@ -114,7 +127,11 @@ function buildMeasurementExposes() {
                 .withLabel(`${label} bone`)
                 .withDescription(`Bone mass for ${label}`)
                 .withUnit('kg')
-                .withHomeAssistant({deviceClass: 'weight', name: `${label} bone`})
+                .withHomeAssistant({
+                    deviceClass: 'weight',
+                    name: `${label} bone`,
+                    icon: 'mdi:bone',
+                })
                 .withValueStep(0.1),
         );
         list.push(
@@ -122,7 +139,8 @@ function buildMeasurementExposes() {
                 .numeric(`${prefix}_bmi`, state)
                 .withLabel(`${label} BMI`)
                 .withDescription(`BMI for ${label}`)
-                .withValueStep(0.01),
+                .withValueStep(0.01)
+                .withHomeAssistant({icon: 'mdi:calculator-variant-outline'}),
         );
     }
 
