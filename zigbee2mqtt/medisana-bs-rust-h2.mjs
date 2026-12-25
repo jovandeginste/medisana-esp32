@@ -13,18 +13,15 @@ const MANUFACTURER_CODE = 0x1234;
 const SCALE_CLUSTER = 'medisanaScale';
 const CONFIG_CLUSTER = 'medisanaConfig';
 
-// Default names used for the person expose labels; the live names are stored
-// on the device, read over the config cluster and editable from Z2M.
-const DEFAULT_PERSON_NAMES = ['Person 1', 'Person 2', 'Person 3', 'Person 4', 'Person 5', 'Person 6', 'Person 7', 'Person 8'];
 const MAX_PERSON_ID = 8;
-const MAX_PERSON_NAME_BYTES = 24;
 const MEASUREMENT_PAYLOAD_LEN = 24;
 const MEASUREMENT_FORMAT_VERSION = 1;
 const FLAG_WEIGHT = 0x01;
 const FLAG_BODY = 0x02;
 
+// Person aliases live on the Home Assistant side; Zigbee uses IDs only.
 function personLabel(person) {
-    return DEFAULT_PERSON_NAMES[person - 1] ?? `Person ${person}`;
+    return `Person ${person}`;
 }
 
 function formatScaleAddress(bytes) {
@@ -52,14 +49,6 @@ function buildMeasurementExposes() {
         const label = personLabel(person);
         const state = exposesLib.access.STATE;
 
-        list.push(
-            exposesLib.presets
-                .text(`${prefix}_name`, exposesLib.access.STATE_SET)
-                .withLabel(`${label} name`)
-                .withDescription(`Scale person ${person} name`)
-                .withHomeAssistant({icon: 'mdi:card-account-details-outline'})
-                .withCategory('config'),
-        );
         list.push(
             exposesLib.presets
                 .text(`${prefix}_timestamp`, state)
@@ -250,14 +239,6 @@ const configFromZigbee = {
         if ('bleScanWindowMs' in data) result.ble_scan_window_ms = Number(data.bleScanWindowMs);
         if ('rereportIntervalS' in data) result.rereport_interval_s = Number(data.rereportIntervalS);
 
-        for (let person = 1; person <= MAX_PERSON_ID; person++) {
-            const attribute = `person${person}Name`;
-            if (attribute in data) {
-                const raw = data[attribute];
-                result[`person_${person}_name`] = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
-            }
-        }
-
         return result;
     },
 };
@@ -297,10 +278,6 @@ async function syncClock(device) {
 
 const CONFIG_READ_BATCHES = [
     ['scaleAddress', 'bleScanIntervalMs', 'bleScanWindowMs', 'rereportIntervalS'],
-    ['person1Name', 'person2Name'],
-    ['person3Name', 'person4Name'],
-    ['person5Name', 'person6Name'],
-    ['person7Name', 'person8Name'],
 ];
 
 async function readConfig(device) {
@@ -345,8 +322,6 @@ const CONFIG_NUMERIC_KEYS = {
     rereport_interval_s: {attribute: 'rereportIntervalS', min: 0, max: 86400},
 };
 
-const PERSON_NAME_KEYS = Array.from({length: MAX_PERSON_ID}, (_, index) => `person_${index + 1}_name`);
-
 const toZigbee = [
     {
         key: ['scale_address'],
@@ -377,25 +352,9 @@ const toZigbee = [
             return {state: {[key]: numeric}};
         },
     },
-    {
-        key: PERSON_NAME_KEYS,
-        convertSet: async (entity, key, value, meta) => {
-            const match = /^person_(\d)_name$/.exec(key);
-            if (!match) throw new Error(`Invalid person name key '${key}'`);
-            const person = Number(match[1]);
-            const name = String(value);
-            if (Buffer.byteLength(name, 'utf8') > MAX_PERSON_NAME_BYTES) {
-                throw new Error(`Person name must be at most ${MAX_PERSON_NAME_BYTES} UTF-8 bytes`);
-            }
-            await entity.write(
-                CONFIG_CLUSTER,
-                {[`person${person}Name`]: name},
-                {manufacturerCode: MANUFACTURER_CODE, timeout: 5000},
-            );
-            return {state: {[key]: name}};
-        },
-    },
 ];
+
+const PERSON_MEASUREMENT_RE = /person_\d+_(?:weight|calories|fat|water|muscle|bone|bmi)$/;
 
 export default {
     zigbeeModel: ['medisana-bs-rust-h2'],
@@ -403,6 +362,15 @@ export default {
     vendor: 'Medisana',
     description: 'Zigbee scale bridge (ESP32-H2 Rust firmware)',
     ota: true,
+    meta: {
+        // Z2M only adds state_class based on a fixed list of expose names; set
+        // it ourselves so HA keeps the long-term statistics for body metrics.
+        overrideHaDiscoveryPayload: (payload) => {
+            if (PERSON_MEASUREMENT_RE.test(payload.object_id ?? '')) {
+                payload.state_class = 'measurement';
+            }
+        },
+    },
     extend: [
         m.deviceAddCustomCluster(SCALE_CLUSTER, {
             name: SCALE_CLUSTER,
@@ -453,17 +421,6 @@ export default {
                     type: Zcl.DataType.UINT32,
                     write: true,
                 },
-                ...Object.fromEntries(
-                    Array.from({length: MAX_PERSON_ID}, (_, index) => [
-                        `person${index + 1}Name`,
-                        {
-                            name: `person${index + 1}Name`,
-                            ID: 0x0010 + index,
-                            type: Zcl.DataType.CHAR_STR,
-                            write: true,
-                        },
-                    ]),
-                ),
             },
             commands: {},
             commandsResponse: {},

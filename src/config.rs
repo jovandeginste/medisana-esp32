@@ -1,13 +1,11 @@
 //! Runtime device configuration exposed over Zigbee and saved in NVRAM.
 //!
-//! The firmware keeps the BLE scale address, BLE scan timings, periodic
-//! measurement refresh interval and the eight person names in a compact
-//! power-fail-safe record.
-
-use crate::measurement::MAX_PERSON_ID;
-
-/// Longest person name in UTF-8 bytes.
-pub const CONFIG_MAX_PERSON_NAME_LEN: usize = 24;
+//! The firmware keeps the BLE scale address, BLE scan timings and periodic
+//! measurement refresh interval in a compact power-fail-safe record.
+//!
+//! Person display names deliberately do not live on the device: Zigbee and
+//! Home Assistant identify scale people only by their person ID (1-8), and
+//! aliases/entity names are managed on the Home Assistant side.
 
 /// Default Medisana BS410 public BLE address (F4:B8:5E:C7:3A:7E).
 pub const DEFAULT_SCALE_ADDRESS: [u8; 6] = [0xF4, 0xB8, 0x5E, 0xC7, 0x3A, 0x7E];
@@ -25,24 +23,12 @@ pub const MIN_BLE_SCAN_WINDOW_MS: u16 = 3;
 pub const DEFAULT_REREPORT_INTERVAL_SECS: u32 = 3600;
 pub const MAX_REREPORT_INTERVAL_SECS: u32 = 86_400;
 
-/// Default names for scale persons 1 through 8.
-pub const DEFAULT_PERSON_NAMES: [&str; MAX_PERSON_ID] = [
-    "Person 1",
-    "Person 2",
-    "Person 3",
-    "Person 4",
-    "Person 5",
-    "Person 6",
-    "Person 7",
-    "Person 8",
-];
-
 /// NVRAM config record header magic.
 pub const CONFIG_RECORD_MAGIC: [u8; 4] = *b"MBCF";
 /// NVRAM config record format version.
-pub const CONFIG_RECORD_VERSION: u8 = 1;
+pub const CONFIG_RECORD_VERSION: u8 = 2;
 /// Total record size including CRC32 (multiple of the flash write word).
-pub const CONFIG_RECORD_LEN: usize = 232;
+pub const CONFIG_RECORD_LEN: usize = 32;
 const _: () = assert!(CONFIG_RECORD_LEN % 4 == 0);
 
 /// Persisted runtime configuration.
@@ -54,25 +40,16 @@ pub struct DeviceConfig {
     pub ble_scan_window_ms: u16,
     /// Seconds between periodic re-reports; zero disables periodic refresh.
     pub rereport_interval_secs: u32,
-    pub person_names: [[u8; CONFIG_MAX_PERSON_NAME_LEN]; MAX_PERSON_ID],
-    pub person_name_lens: [u8; MAX_PERSON_ID],
 }
 
 impl DeviceConfig {
     pub fn new() -> Self {
-        let mut config = Self {
+        Self {
             scale_address: DEFAULT_SCALE_ADDRESS,
             ble_scan_interval_ms: DEFAULT_BLE_SCAN_INTERVAL_MS,
             ble_scan_window_ms: DEFAULT_BLE_SCAN_WINDOW_MS,
             rereport_interval_secs: DEFAULT_REREPORT_INTERVAL_SECS,
-            person_names: [[0; CONFIG_MAX_PERSON_NAME_LEN]; MAX_PERSON_ID],
-            person_name_lens: [0; MAX_PERSON_ID],
-        };
-        for (index, name) in DEFAULT_PERSON_NAMES.iter().enumerate() {
-            config.person_name_lens[index] = name.len() as u8;
-            config.person_names[index][..name.len()].copy_from_slice(name.as_bytes());
         }
-        config
     }
 
     pub fn is_valid(&self) -> bool {
@@ -83,40 +60,6 @@ impl DeviceConfig {
             && self.ble_scan_window_ms >= MIN_BLE_SCAN_WINDOW_MS
             && self.ble_scan_window_ms <= self.ble_scan_interval_ms
             && self.rereport_interval_secs <= MAX_REREPORT_INTERVAL_SECS
-            && self.person_names.iter().zip(self.person_name_lens).all(
-                |(bytes, len)| {
-                    let len = usize::from(len);
-                    len <= CONFIG_MAX_PERSON_NAME_LEN
-                        && core::str::from_utf8(&bytes[..len]).is_ok()
-                },
-            )
-    }
-
-    /// Name for a person ID (1-8), if the ID is valid.
-    pub fn person_name(&self, person: u8) -> Option<&str> {
-        let index = usize::from(person).checked_sub(1)?;
-        if index >= MAX_PERSON_ID {
-            return None;
-        }
-        let len = usize::from(self.person_name_lens[index]);
-        if len > CONFIG_MAX_PERSON_NAME_LEN {
-            return None;
-        }
-        core::str::from_utf8(&self.person_names[index][..len]).ok()
-    }
-
-    /// Store a name for a person ID (1-8), returning false if invalid.
-    pub fn set_person_name(&mut self, person: u8, name: &str) -> bool {
-        let Some(index) = usize::from(person).checked_sub(1) else {
-            return false;
-        };
-        if index >= MAX_PERSON_ID || name.len() > CONFIG_MAX_PERSON_NAME_LEN {
-            return false;
-        }
-        self.person_names[index].fill(0);
-        self.person_names[index][..name.len()].copy_from_slice(name.as_bytes());
-        self.person_name_lens[index] = name.len() as u8;
-        true
     }
 
     /// Store a 6-byte scale address in display order.
@@ -185,12 +128,6 @@ pub fn encode_config_record(sequence: u32, config: &DeviceConfig) -> [u8; CONFIG
     out[20..22].copy_from_slice(&config.ble_scan_window_ms.to_le_bytes());
     out[22..26].copy_from_slice(&config.rereport_interval_secs.to_le_bytes());
 
-    for (index, name) in config.person_names.iter().enumerate() {
-        let start = 26 + index * (1 + CONFIG_MAX_PERSON_NAME_LEN);
-        out[start] = config.person_name_lens[index];
-        out[start + 1..start + 1 + CONFIG_MAX_PERSON_NAME_LEN].copy_from_slice(name);
-    }
-
     let crc = crc32(&out[..CONFIG_RECORD_LEN - 4]);
     out[CONFIG_RECORD_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
     out
@@ -217,7 +154,7 @@ pub fn decode_config_record(input: &[u8]) -> Option<(u32, DeviceConfig)> {
     }
 
     let sequence = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
-    let mut config = DeviceConfig {
+    let config = DeviceConfig {
         scale_address: [
             record[12], record[13], record[14], record[15], record[16], record[17],
         ],
@@ -226,14 +163,7 @@ pub fn decode_config_record(input: &[u8]) -> Option<(u32, DeviceConfig)> {
         rereport_interval_secs: u32::from_le_bytes([
             record[22], record[23], record[24], record[25],
         ]),
-        person_names: [[0; CONFIG_MAX_PERSON_NAME_LEN]; MAX_PERSON_ID],
-        person_name_lens: [0; MAX_PERSON_ID],
     };
-    for (index, name) in config.person_names.iter_mut().enumerate() {
-        let start = 26 + index * (1 + CONFIG_MAX_PERSON_NAME_LEN);
-        config.person_name_lens[index] = record[start];
-        name.copy_from_slice(&record[start + 1..start + 1 + CONFIG_MAX_PERSON_NAME_LEN]);
-    }
 
     config.is_valid().then_some((sequence, config))
 }
@@ -246,10 +176,10 @@ mod tests {
     fn defaults_are_valid_and_round_trip() {
         let config = DeviceConfig::new();
         assert!(config.is_valid());
-        assert_eq!(config.person_name(1), Some("Person 1"));
-        assert_eq!(config.person_name(5), Some("Person 5"));
-        assert_eq!(config.person_name(8), Some("Person 8"));
         assert_eq!(config.scale_address, DEFAULT_SCALE_ADDRESS);
+        assert_eq!(config.ble_scan_interval_ms, 100);
+        assert_eq!(config.ble_scan_window_ms, 10);
+        assert_eq!(config.rereport_interval_secs, 3600);
 
         let record = encode_config_record(42, &config);
         let (sequence, restored) = decode_config_record(&record).expect("valid record");
@@ -260,7 +190,6 @@ mod tests {
     #[test]
     fn persists_changed_fields() {
         let mut config = DeviceConfig::new();
-        assert!(config.set_person_name(6, "Zes"));
         assert!(config.set_scale_address([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]));
         assert!(config.set_ble_scan_interval_ms(200));
         assert!(config.set_ble_scan_window_ms(20));
@@ -270,17 +199,11 @@ mod tests {
         let record = encode_config_record(9, &config);
         let (_, restored) = decode_config_record(&record).expect("valid record");
         assert_eq!(restored, config);
-        assert_eq!(restored.person_name(6), Some("Zes"));
     }
 
     #[test]
     fn validates_fields() {
         let mut config = DeviceConfig::new();
-        assert!(!config.set_person_name(9, "Nobody"));
-        assert!(!config.set_person_name(1, "1234567890123456789012345"));
-        assert!(config.set_person_name(1, "Zoë"));
-        assert_eq!(config.person_name(1), Some("Zoë"));
-
         assert!(!config.set_scale_address([0; 6]));
         assert!(!config.set_scale_address([0xFF; 6]));
         assert!(config.set_scale_address([1, 2, 3, 4, 5, 6]));
@@ -293,12 +216,13 @@ mod tests {
         assert!(config.set_ble_scan_interval_ms(50));
         assert!(!config.is_valid());
 
-        assert!(config.set_ble_scan_interval_ms(10_000));
-        assert!(config.is_valid());
         assert!(!config.set_ble_scan_interval_ms(MAX_BLE_SCAN_INTERVAL_MS + 1));
         assert!(!config.set_ble_scan_window_ms(0));
         assert!(!config.set_ble_scan_window_ms(MIN_BLE_SCAN_WINDOW_MS - 1));
         assert!(!config.set_rereport_interval_secs(MAX_REREPORT_INTERVAL_SECS + 1));
+
+        assert!(config.set_ble_scan_interval_ms(10_000));
+        assert!(config.is_valid());
     }
 
     #[test]
@@ -309,7 +233,7 @@ mod tests {
         assert!(decode_config_record(&record[..CONFIG_RECORD_LEN - 1]).is_none());
 
         let mut bad_crc = record;
-        bad_crc[30] ^= 0x01;
+        bad_crc[16] ^= 0x01;
         assert!(decode_config_record(&bad_crc).is_none());
 
         let mut bad_magic = record;

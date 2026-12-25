@@ -42,9 +42,9 @@ Current state:
     10-10000 ms interval and 3-10000 ms window).
   - `RereportIntervalS` (`0x0003`, `uint32`): periodic refresh interval for
     stored measurements; `0` disables it.
-  - `Person1Name`..`Person8Name` (`0x0010`..`0x0017`, character strings, up to
-    24 UTF-8 bytes). The firmware defaults to generic names `Person 1`..`Person 8`.
-  Values are validated, applied immediately and persisted in flash.
+  Values are validated, applied immediately and persisted in flash. Person
+  names are not stored on the device; measurements are keyed by person ID
+  (1-8) and names/aliases belong on the Home Assistant side.
 - Persists the merged state (profile, weight, body values and timestamps) for
   all eight persons in internal flash, in two alternating 4 KiB sectors
   (`0x3f4000..0x3f6000`) protected by a sequence number and CRC32. On boot the
@@ -73,15 +73,14 @@ Copy `zigbee2mqtt/medisana-bs-rust-h2.mjs` to Zigbee2MQTT's
 `external_converters` directory and set `advanced.enable_external_js: true` in
 Zigbee2MQTT's configuration (required since 2.11). On pairing, the device is
 recognised by its Basic cluster model identifier `medisana-bs-rust-h2` and
-exposes `linkquality`, per-person sensors (`person_<id>_name`, `_weight`,
+exposes `linkquality`, per-person sensors (`person_<id>_weight`,
 `_timestamp`, `_calories`, `_fat`, `_water`, `_muscle`, `_bone`, `_bmi`) and
 writable configuration entities (`scale_address`, `ble_scan_interval_ms`,
-`ble_scan_window_ms`, `rereport_interval_s`). Person names are stored on the
-device and exposed as editable `person_<id>_name` text entities; changes made
-in Z2M are written over Zigbee and persisted in NVRAM. The converter reads
-the live configuration on configure and device announce. If you change the
-model identifier, cluster/attribute IDs or manufacturer code in the firmware,
-update the matching constants at the top of the converter.
+`ble_scan_window_ms`, `rereport_interval_s`). Persons are identified by ID
+only; display-name aliases are managed on the Home Assistant side. The
+converter reads the live configuration on configure and device announce. If
+you change the model identifier, cluster/attribute IDs or manufacturer code in
+the firmware, update the matching constants at the top of the converter.
 
 ## Build and flash
 
@@ -113,12 +112,10 @@ survive these flashes.
 
 ## OTA firmware updates
 
-The converter enables Zigbee2MQTT OTA support (`ota: true`). To configure a
-person name or the scale address over Z2M you can use the writable entities in
-the frontend/Home Assistant, or publish a set message such as:
-`mosquitto_pub -t zigbee2mqtt/bs410/set -m '{"person_1_name":"Person 1"}'`.
-
-Build a new firmware with an incremented file version:
+The converter enables Zigbee2MQTT OTA support (`ota: true`). Device
+configuration (scale address, BLE scan timings, measurement refresh interval)
+can be edited through the writable Z2M entities in the frontend/Home
+Assistant. Build a new firmware with an incremented file version:
 
 ```sh
 OTA_FILE_VERSION=2 cargo build --release --features firmware

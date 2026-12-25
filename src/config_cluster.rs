@@ -5,10 +5,11 @@
 //! - `BleScanIntervalMs` (`0x0001`, uint16)
 //! - `BleScanWindowMs` (`0x0002`, uint16)
 //! - `RereportIntervalS` (`0x0003`, uint32; 0 disables refresh)
-//! - `Person1Name`..`Person8Name` (`0x0010`..`0x0017`, character string)
+//!
+//! Person display names intentionally stay out of the firmware and Zigbee
+//! cluster; scale people are identified by their person ID only.
 
 use medisana_bs_firmware::config::DeviceConfig;
-use medisana_bs_firmware::measurement::MAX_PERSON_ID;
 use medisana_bs_firmware::scale_cluster::MANUFACTURER_CODE;
 use spin::Mutex;
 use zigbee_cluster_library::frame::Status;
@@ -23,8 +24,6 @@ use zigbee_cluster_library::types::ids::TypeId;
 use zigbee_cluster_library::types::integers::Uint16;
 use zigbee_cluster_library::types::integers::Uint32;
 use zigbee_cluster_library::types::strings::ShortOctetString;
-use zigbee_cluster_library::types::strings::ShortStr;
-use zigbee_cluster_library::types::strings::ShortText;
 use zigbee_core::zdo::ClusterReply;
 use zigbee_core::zdo::ClusterRequest;
 use zigbee_core::zdo::ClusterRequestHandler;
@@ -47,32 +46,11 @@ pub const BLE_SCAN_WINDOW_MS: Attribute<Uint16, ReadWrite> =
 pub const REREPORT_INTERVAL_S: Attribute<Uint32, ReadWrite> =
     CONFIG_CLUSTER.attribute(AttributeId(0x0003), "RereportIntervalS");
 
-const PERSON_NAME_BASE_ID: u16 = 0x0010;
-
-pub const PERSON_NAME_ATTRS: [Attribute<ShortText, ReadWrite>; MAX_PERSON_ID] = [
-    CONFIG_CLUSTER.attribute(AttributeId(0x0010), "Person1Name"),
-    CONFIG_CLUSTER.attribute(AttributeId(0x0011), "Person2Name"),
-    CONFIG_CLUSTER.attribute(AttributeId(0x0012), "Person3Name"),
-    CONFIG_CLUSTER.attribute(AttributeId(0x0013), "Person4Name"),
-    CONFIG_CLUSTER.attribute(AttributeId(0x0014), "Person5Name"),
-    CONFIG_CLUSTER.attribute(AttributeId(0x0015), "Person6Name"),
-    CONFIG_CLUSTER.attribute(AttributeId(0x0016), "Person7Name"),
-    CONFIG_CLUSTER.attribute(AttributeId(0x0017), "Person8Name"),
-];
-
-const ATTRIBUTES: [AttrInfo; 4 + MAX_PERSON_ID] = [
+const ATTRIBUTES: [AttrInfo; 4] = [
     SCALE_ADDRESS.attr_info(),
     BLE_SCAN_INTERVAL_MS.attr_info(),
     BLE_SCAN_WINDOW_MS.attr_info(),
     REREPORT_INTERVAL_S.attr_info(),
-    PERSON_NAME_ATTRS[0].attr_info(),
-    PERSON_NAME_ATTRS[1].attr_info(),
-    PERSON_NAME_ATTRS[2].attr_info(),
-    PERSON_NAME_ATTRS[3].attr_info(),
-    PERSON_NAME_ATTRS[4].attr_info(),
-    PERSON_NAME_ATTRS[5].attr_info(),
-    PERSON_NAME_ATTRS[6].attr_info(),
-    PERSON_NAME_ATTRS[7].attr_info(),
 ];
 
 struct ConfigState {
@@ -101,11 +79,6 @@ impl ConfigServer {
     pub fn rereport_interval_secs(&self) -> u32 {
         self.state.lock().config.rereport_interval_secs
     }
-}
-
-fn person_name_index(id: AttributeId) -> Option<usize> {
-    let offset = id.0.checked_sub(PERSON_NAME_BASE_ID)?;
-    (usize::from(offset) < MAX_PERSON_ID).then_some(usize::from(offset))
 }
 
 fn update_config<F>(server: &ConfigServer, update: F) -> Status
@@ -172,16 +145,6 @@ impl ClusterServer for ConfigServer {
                 out,
                 offset,
             ) {
-                Ok(()) => Status::Success,
-                Err(_) => Status::InsufficientSpace,
-            };
-        }
-        if let Some(index) = person_name_index(id) {
-            let name = config.person_name(index as u8 + 1).unwrap_or("");
-            let Some(short) = ShortStr::new(name) else {
-                return Status::Failure;
-            };
-            return match PERSON_NAME_ATTRS[index].encode(short, out, offset) {
                 Ok(()) => Status::Success,
                 Err(_) => Status::InsufficientSpace,
             };
@@ -254,21 +217,6 @@ impl ClusterServer for ConfigServer {
             return match REREPORT_INTERVAL_S.decode(type_id, bytes, offset) {
                 Ok(Uint32(value)) => update_config(self, |config| {
                     if config.set_rereport_interval_secs(value) {
-                        Status::Success
-                    } else {
-                        Status::InvalidValue
-                    }
-                }),
-                Err(_) => Status::InvalidValue,
-            };
-        }
-        if let Some(index) = person_name_index(id) {
-            if type_id != PERSON_NAME_ATTRS[index].type_id() {
-                return Status::InvalidDataType;
-            }
-            return match PERSON_NAME_ATTRS[index].decode(type_id, bytes, offset) {
-                Ok(name) => update_config(self, |config| {
-                    if config.set_person_name(index as u8 + 1, name.as_str()) {
                         Status::Success
                     } else {
                         Status::InvalidValue

@@ -20,7 +20,7 @@
   - `0xFC01` `MedisanaScale`: `LatestMeasurement` (`0x0000`, octet string) and
     writable `UnixTime` (`0x0001`, `uint32`).
   - `0xFC02` `MedisanaConfig`: writable `ScaleAddress`, `BleScanIntervalMs`,
-    `BleScanWindowMs`, `RereportIntervalS` and `Person1Name`..`Person8Name`.
+    `BleScanWindowMs` and `RereportIntervalS`.
 - Retry failed measurement reports until the coordinator confirms delivery.
 - Support Zigbee OTA Upgrade (`0x0019`) as a client on the coordinator network:
   expose it in the output cluster list, request/accept image pages with
@@ -41,7 +41,6 @@
   region (`0x3f0000..0x3f4000`) and device configuration store
   (`0x3f6000..0x3f8000`).
 - Persist configuration written from Zigbee2MQTT and apply it at runtime.
-  Default person names are generic (`Person 1`..`Person 8`).
 - Restore the newest valid snapshot on boot and republish stored person
   measurements after rejoin.
 - Re-report the last stored measurement of every person with data at the
@@ -52,11 +51,12 @@
 ## Zigbee2MQTT and Home Assistant
 
 - Provide an external converter installing `medisana-bs-rust-h2` with custom
-  clusters and per-person Home Assistant exposes for `name`, `timestamp`,
-  `weight`, `bmi`, `calories`, `fat`, `water`, `muscle` and `bone`.
-- Expose the firmware configuration fields and person display names as
-  writable Z2M entities; names are stored on the device and read back by the
-  converter on configure/announce.
+  clusters and per-person Home Assistant exposes for `timestamp`, `weight`,
+  `bmi`, `calories`, `fat`, `water`, `muscle` and `bone`.
+- Use only person IDs (1-8) in firmware and Zigbee2MQTT; display-name aliases
+  belong on the Home Assistant side.
+- Expose the firmware configuration fields as writable Z2M entities and keep
+  long-term statistics enabled (`state_class: measurement`) for body metrics.
 - All Home Assistant entities must have explicit names, including exposes with
   a `device_class`.
 - Advertise OTA support in the converter and provide a local OTA index/image
