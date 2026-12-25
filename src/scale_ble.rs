@@ -19,6 +19,7 @@ use medisana_bs_firmware::scale_protocol::decode_metric;
 use medisana_bs_firmware::scale_protocol::encode_time_command;
 use trouble_host::prelude::*;
 
+use crate::config_cluster::ConfigServer;
 use crate::scale_store::ScaleStore;
 
 /// Number of HCI command slots for the external controller.
@@ -48,10 +49,18 @@ const WEIGHT_UUID: u16 = 0x8A21;
 const BODY_UUID: u16 = 0x8A22;
 const COMMAND_UUID: u16 = 0x8A81;
 
-/// BLE public address of the Medisana BS410 scale (F4:B8:5E:C7:3A:7E).
-fn target_address() -> Address {
-    let real_scale = [0x7E, 0x3A, 0xC7, 0x5E, 0xB8, 0xF4];
-    Address::new(AddrKind::PUBLIC, BdAddr::new(real_scale))
+/// Build the BLE public address from the configured display-order bytes
+/// (for example F4:B8:5E:C7:3A:7E becomes the controller's little-endian form).
+fn target_address(scale_address: [u8; 6]) -> Address {
+    let address = [
+        scale_address[5],
+        scale_address[4],
+        scale_address[3],
+        scale_address[2],
+        scale_address[1],
+        scale_address[0],
+    ];
+    Address::new(AddrKind::PUBLIC, BdAddr::new(address))
 }
 
 /// How long to listen for scale notifications per connection.
@@ -64,6 +73,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub async fn run(
     controller: BleController,
     scale: &'static ScaleServer,
+    config_server: &'static ConfigServer,
     initial_state: ScaleState,
     mut store: ScaleStore,
 ) -> ! {
@@ -79,10 +89,6 @@ pub async fn run(
 
     let _ = join(runner.run(), async {
         let mut state = initial_state;
-        let target = target_address();
-        let filter = [target];
-
-        println!("BLE: target {} ({:?})", target, target.kind);
 
         loop {
             if crate::OTA_ACTIVE.load(Ordering::Relaxed) {
@@ -93,22 +99,25 @@ pub async fn run(
                 println!("BLE: scale scanning resumed");
             }
 
+            let cfg = config_server.config();
+            let target = target_address(cfg.scale_address);
+            let filter = [target];
             println!("BLE: scanning for scale {} ({:?})...", target, target.kind);
 
-            let config = ConnectConfig {
+            let connect_config = ConnectConfig {
                 connect_params: RequestedConnParams::default(),
                 scan_config: ScanConfig {
                     // Passive low-duty scan: BLE and 802.15.4 share the radio
                     // on ESP32-H2 and active scanning starves Zigbee reports.
                     active: false,
                     filter_accept_list: &filter,
-                    interval: Duration::from_millis(100),
-                    window: Duration::from_millis(10),
+                    interval: Duration::from_millis(u64::from(cfg.ble_scan_interval_ms)),
+                    window: Duration::from_millis(u64::from(cfg.ble_scan_window_ms)),
                     ..Default::default()
                 },
             };
 
-            let scan = with_timeout(CONNECT_TIMEOUT, central.connect(&config));
+            let scan = with_timeout(CONNECT_TIMEOUT, central.connect(&connect_config));
             let ota_started = async {
                 while !crate::OTA_ACTIVE.load(Ordering::Relaxed) {
                     Timer::after_millis(100).await;

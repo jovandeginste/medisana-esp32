@@ -15,12 +15,9 @@ Current state:
   (`CAPABILITY = 0x8C`). Zigbee2MQTT commands and OTA blocks are delivered
   directly instead of waiting for parent polls; the `zigbee-rs` stack still
   handles network/key persistence and link maintenance.
-- Exposes a manufacturer-specific `Uptime` cluster (`0xFC00`, placeholder
-  manufacturer code `0x1234`) with `UptimeSeconds` (`0x0000`, `uint32`,
-  read-only/reportable), reported every 10 seconds.
-- Acts as a BLE central for the Medisana BS410 scale at its public address
-  `F4:B8:5E:C7:3A:7E`. Adjust the target in `src/scale_ble.rs` for another
-  scale. It subscribes to the person (`0x8a82`),
+- Acts as a BLE central for the Medisana BS410 scale. The default public
+  address is `F4:B8:5E:C7:3A:7E` and can be changed at runtime over Zigbee. It
+  subscribes to the person (`0x8a82`),
   weight (`0x8a21`) and body (`0x8a22`) characteristics, writes the current
   scale clock to the command characteristic (`0x8a81`) and decodes the
   notifications.
@@ -33,17 +30,30 @@ Current state:
     used to set the BS410 clock. The ESP32-H2 has no battery-backed clock, so
     Zigbee2MQTT writes this on configure and whenever the device announces
     itself. Measurements are retried until Zigbee confirms delivery.
-- Uses a passive, low-duty BLE scan (10%) so BLE and Zigbee share the
-  ESP32-H2 radio. The scan is paused while an OTA image downloads so the
+- Uses a passive, low-duty BLE scan (default 10 ms window / 100 ms interval)
+  so BLE and Zigbee share the ESP32-H2 radio. The scan timings are configurable
+  over Zigbee, and scanning is paused while an OTA image downloads so the
   Zigbee transfer gets the radio.
+- Exposes a manufacturer-specific `MedisanaConfig` cluster (`0xFC02`,
+  manufacturer code `0x1234`) with read/write attributes for:
+  - `ScaleAddress` (`0x0000`, 6-byte octet string): BLE public address of the
+    scale.
+  - `BleScanIntervalMs` / `BleScanWindowMs` (`0x0001`/`0x0002`, `uint16`).
+  - `RereportIntervalS` (`0x0003`, `uint32`): periodic refresh interval for
+    stored measurements; `0` disables it.
+  - `Person1Name`..`Person8Name` (`0x0010`..`0x0017`, character strings, up to
+    24 UTF-8 bytes). The firmware defaults to generic names `Person 1`..`Person 8`.
+  Values are validated, applied immediately and persisted in flash.
 - Persists the merged state (profile, weight, body values and timestamps) for
   all eight persons in internal flash, in two alternating 4 KiB sectors
   (`0x3f4000..0x3f6000`) protected by a sequence number and CRC32. On boot the
   newest valid snapshot is restored, its non-empty persons are queued for
   Zigbee reporting, and later scale samples merge with the restored state. A
   power loss during a save falls back to the previous slot. The flash mutex is
-  shared with the Zigbee persistence region (`0x3f0000..0x3f4000`). The last
-  stored snapshot of every person with data is also re-reported once per hour.
+  shared with the Zigbee persistence region (`0x3f0000..0x3f4000`) and the
+  device configuration store (`0x3f6000..0x3f8000`, also two alternating
+  sectors). The last stored snapshot of every person with data is re-reported
+  at the configured `RereportIntervalS` interval (default 3600 seconds).
 - Supports Zigbee OTA firmware updates as a standard OTA client (`0x0019`).
   It uses Image Page Requests (400-byte pages with 50-byte blocks) so page
   downloads are not limited to one block per request. The partition table
@@ -62,12 +72,15 @@ Copy `zigbee2mqtt/medisana-bs-rust-h2.mjs` to Zigbee2MQTT's
 `external_converters` directory and set `advanced.enable_external_js: true` in
 Zigbee2MQTT's configuration (required since 2.11). On pairing, the device is
 recognised by its Basic cluster model identifier `medisana-bs-rust-h2` and
-exposes `uptime`, `linkquality` and per-person sensors (`person_<id>_name`,
-`_weight`, `_timestamp`, `_calories`, `_fat`, `_water`, `_muscle`, `_bone`,
-`_bmi`). The person names are the `PERSON_NAMES` array at the top of the
-converter. If you change the model identifier, cluster/attribute IDs or
-manufacturer code in the firmware, update the matching constants at the top of
-the converter.
+exposes `linkquality`, per-person sensors (`person_<id>_name`, `_weight`,
+`_timestamp`, `_calories`, `_fat`, `_water`, `_muscle`, `_bone`, `_bmi`) and
+writable configuration entities (`scale_address`, `ble_scan_interval_ms`,
+`ble_scan_window_ms`, `rereport_interval_s`). Person names are stored on the
+device and exposed as editable `person_<id>_name` text entities; changes made
+in Z2M are written over Zigbee and persisted in NVRAM. The converter reads
+the live configuration on configure and device announce. If you change the
+model identifier, cluster/attribute IDs or manufacturer code in the firmware,
+update the matching constants at the top of the converter.
 
 ## Build and flash
 
@@ -99,8 +112,12 @@ survive these flashes.
 
 ## OTA firmware updates
 
-The converter enables Zigbee2MQTT OTA support (`ota: true`). Build a new
-firmware with an incremented file version:
+The converter enables Zigbee2MQTT OTA support (`ota: true`). To configure a
+person name or the scale address over Z2M you can use the writable entities in
+the frontend/Home Assistant, or publish a set message such as:
+`mosquitto_pub -t zigbee2mqtt/bs410/set -m '{"person_1_name":"Person 1"}'`.
+
+Build a new firmware with an incremented file version:
 
 ```sh
 OTA_FILE_VERSION=2 cargo build --release --features firmware

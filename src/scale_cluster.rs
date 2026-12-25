@@ -32,7 +32,7 @@ use zigbee_core::zdo::ClusterRequestHandler;
 use crate::measurement::MAX_PERSON_ID;
 use crate::measurement::MEASUREMENT_PAYLOAD_LEN;
 
-/// Placeholder manufacturer code shared with the uptime cluster.
+/// Placeholder manufacturer code shared by the custom clusters.
 pub const MANUFACTURER_CODE: ManufacturerCode = ManufacturerCode(0x1234);
 
 /// Manufacturer-specific cluster carrying scale measurements.

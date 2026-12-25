@@ -1,7 +1,8 @@
-//! ESP32-H2 Zigbee firmware scaffold.
+//! ESP32-H2 Zigbee firmware for the Medisana BS410 scale bridge.
 //!
-//! Joins an open Zigbee network as an end device and reports the seconds since
-//! boot every 10 seconds on the manufacturer-specific uptime cluster.
+//! Joins an open Zigbee network as a mains-powered end device, decodes the
+//! scale over BLE and exposes measurements plus runtime configuration through
+//! manufacturer-specific Zigbee clusters.
 
 #![no_std]
 #![no_main]
@@ -11,6 +12,8 @@ use core::ops::Range;
 mod scale_ble;
 mod ota_flash;
 mod ota_task;
+mod config_cluster;
+mod config_store;
 mod scale_store;
 mod shared_flash;
 
@@ -26,6 +29,7 @@ use esp_radio::ieee802154::Ieee802154;
 use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
+use medisana_bs_firmware::config::DeviceConfig as Configuration;
 use medisana_bs_firmware::measurement::encode_measurement_payload;
 use medisana_bs_firmware::ota::OtaServer;
 use medisana_bs_firmware::ota::OTA_CLUSTER_ID;
@@ -34,13 +38,8 @@ use medisana_bs_firmware::measurement::ScaleState;
 use medisana_bs_firmware::measurement::MAX_PERSON_ID;
 use medisana_bs_firmware::scale_cluster::encode_measurement_report;
 use medisana_bs_firmware::scale_cluster::ScaleServer;
+use medisana_bs_firmware::scale_cluster::MANUFACTURER_CODE;
 use medisana_bs_firmware::scale_cluster::SCALE_CLUSTER_ID;
-use medisana_bs_firmware::uptime::UptimeReporter;
-use medisana_bs_firmware::uptime::UPTIME_REPORT_INTERVAL_SECS;
-use medisana_bs_firmware::uptime_cluster::encode_uptime_report;
-use medisana_bs_firmware::uptime_cluster::UptimeServer;
-use medisana_bs_firmware::uptime_cluster::UPTIME_CLUSTER_ID;
-use medisana_bs_firmware::uptime_cluster::UPTIME_MANUFACTURER_CODE;
 
 use zigbee::CurrentPowerMode;
 use zigbee::CurrentPowerSourceLevel;
@@ -70,6 +69,9 @@ use zigbee_cluster_library::sender::ZclSender;
 use zigbee_cluster_library::sender::ZclUnicast;
 use zigbee_cluster_library::server::UnsupportedClusterResponder;
 
+use crate::config_cluster::ConfigServer;
+use crate::config_cluster::CONFIG_CLUSTER_ID;
+use crate::config_store::ConfigStore;
 use crate::ota_flash::OtaFlash;
 use crate::ota_task::ota_task;
 use crate::scale_store::ScaleStore;
@@ -104,8 +106,8 @@ const SCAN_DURATION: u8 = 1;
 /// Channels scanned when joining (Zigbee2MQTT's channel).
 const CHANNELS: Range<u8> = 11..12;
 
-/// Endpoint exposing the uptime cluster.
-const UPTIME_ENDPOINT: u8 = 1;
+/// Endpoint exposing the measurement and configuration clusters.
+const ZIGBEE_ENDPOINT: u8 = 1;
 
 /// Coordinator endpoint for reports.
 const COORDINATOR_ENDPOINT: u8 = 1;
@@ -114,12 +116,12 @@ const COORDINATOR_ENDPOINT: u8 = 1;
 /// when idle (the radio is shared with BLE by the hardware coexistence).
 const CAPABILITY: u8 = 0x8c;
 
-/// Clusters served on [`UPTIME_ENDPOINT`].
+/// Clusters served on [`ZIGBEE_ENDPOINT`].
 static INPUT_CLUSTERS: [u16; 4] = [
     basic::CLUSTER_ID,
     identify::CLUSTER_ID,
-    UPTIME_CLUSTER_ID,
     SCALE_CLUSTER_ID,
+    CONFIG_CLUSTER_ID,
 ];
 static OUTPUT_CLUSTERS: [u16; 1] = [OTA_CLUSTER_ID];
 // Clusters with a request handler, including the OTA client's inbound
@@ -127,14 +129,14 @@ static OUTPUT_CLUSTERS: [u16; 1] = [OTA_CLUSTER_ID];
 static SERVED_CLUSTERS: [u16; 5] = [
     basic::CLUSTER_ID,
     identify::CLUSTER_ID,
-    UPTIME_CLUSTER_ID,
     SCALE_CLUSTER_ID,
+    CONFIG_CLUSTER_ID,
     OTA_CLUSTER_ID,
 ];
 
 /// Endpoints advertised to the network for service discovery.
 static ENDPOINTS: [SimpleDescriptor; 1] = [SimpleDescriptor {
-    endpoint: UPTIME_ENDPOINT,
+    endpoint: ZIGBEE_ENDPOINT,
     profile_id: profile::HOME_AUTOMATION,
     // Home Automation "Simple Sensor" device id.
     device_id: 0x000C,
@@ -155,15 +157,15 @@ static BASIC: BasicServer = BasicServer {
 };
 
 static IDENTIFY: IdentifyServer = IdentifyServer::new();
-static UPTIME: UptimeServer = UptimeServer::new();
 static SCALE: ScaleServer = ScaleServer::new();
 static OTA: OtaServer = OtaServer::new();
+static CONFIG_SERVER: StaticCell<ConfigServer> = StaticCell::new();
 
 type ZigbeeFlash = zigbee::storage::FlashStorage<BlockingAsync<SharedFlash>>;
 
 type Handler = (
     (BasicServer<'static>, &'static IdentifyServer),
-    (&'static UptimeServer, &'static ScaleServer),
+    (&'static ScaleServer, &'static ConfigServer),
     (&'static OtaServer, UnsupportedClusterResponder<'static>),
 );
 
@@ -199,7 +201,7 @@ fn stack_config() -> StackConfig<'static> {
                 // logical_type and mac_capabilities come from DeviceConfig
                 // bit 3: 2400 MHz band.
                 frequency_bands: FrequencyBands(0x08),
-                manufacturer_code: UPTIME_MANUFACTURER_CODE.0,
+                manufacturer_code: MANUFACTURER_CODE.0,
                 maximum_buffer_size: 80,
                 maximum_incoming_transfer_size: 128,
                 maximum_outgoing_transfer_size: 128,
@@ -239,16 +241,13 @@ async fn identify_task() {
     }
 }
 
-/// Reports uptime every 10 seconds and forwards scale measurements. The last
-/// stored measurement of every person is also re-reported once per hour.
+/// Forwards measurement snapshots and periodically re-reports stored records.
 #[embassy_executor::task]
-async fn report_task(stack: &'static Stack) {
+async fn report_task(stack: &'static Stack, config: &'static ConfigServer) {
     stack.wait_until_joined().await;
-    println!("Joined Zigbee network; reporting uptime every {UPTIME_REPORT_INTERVAL_SECS}s");
+    println!("Joined Zigbee network; forwarding scale measurements");
 
-    let mut uptime_reporter = UptimeReporter::every_10_seconds();
     let mut measurement_sequence: u8 = 0;
-    let mut uptime_sequence: u8 = 0;
     let mut last_time_sync_generation: usize = 0;
     let mut last_measurement_refresh_seconds = esp_hal::time::Instant::now()
         .duration_since_epoch()
@@ -261,10 +260,15 @@ async fn report_task(stack: &'static Stack) {
             .duration_since_epoch()
             .as_secs() as u32;
 
-        if now_seconds.wrapping_sub(last_measurement_refresh_seconds) >= 3600 {
+        let refresh_interval = config.rereport_interval_secs();
+        if refresh_interval > 0
+            && now_seconds.wrapping_sub(last_measurement_refresh_seconds) >= refresh_interval
+        {
             last_measurement_refresh_seconds = now_seconds;
             let queued = SCALE.requeue_measurements();
-            println!("Measurements: queued {queued} stored person record(s) for hourly refresh");
+            println!(
+                "Measurements: queued {queued} stored person record(s) for refresh (interval {refresh_interval}s)"
+            );
         }
 
         let time_sync_generation = SCALE.time_sync_generation();
@@ -282,7 +286,7 @@ async fn report_task(stack: &'static Stack) {
                 .send_zcl_unicast(
                     ZclUnicast {
                         dst_short: ShortAddress::COORDINATOR.0,
-                        src_endpoint: UPTIME_ENDPOINT,
+                        src_endpoint: ZIGBEE_ENDPOINT,
                         dst_endpoint: COORDINATOR_ENDPOINT,
                         profile_id: profile::HOME_AUTOMATION,
                         cluster_id: SCALE_CLUSTER_ID,
@@ -308,37 +312,6 @@ async fn report_task(stack: &'static Stack) {
                 ),
             }
         }
-
-        let Some(uptime_seconds) = uptime_reporter.poll(now_seconds) else {
-            continue;
-        };
-
-        UPTIME.set_uptime_seconds(uptime_seconds);
-        uptime_sequence = uptime_sequence.wrapping_add(1);
-
-        let frame = encode_uptime_report(uptime_sequence, uptime_seconds);
-        let result = stack
-            .device()
-            .send_zcl_unicast(
-                ZclUnicast {
-                    dst_short: ShortAddress::COORDINATOR.0,
-                    src_endpoint: UPTIME_ENDPOINT,
-                    dst_endpoint: COORDINATOR_ENDPOINT,
-                    profile_id: profile::HOME_AUTOMATION,
-                    cluster_id: UPTIME_CLUSTER_ID,
-                },
-                &frame,
-                &mut Delay,
-            )
-            .await;
-
-        match result {
-            Ok(confirm) if confirm.status == ApsdeSapConfirmStatus::Success => {
-                println!("Reported uptime: {uptime_seconds}s (seq={uptime_sequence})");
-            }
-            Ok(confirm) => println!("Uptime report failed: {:?}", confirm.status),
-            Err(error) => println!("Uptime report encode error: {error:?}"),
-        }
     }
 }
 
@@ -354,6 +327,33 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     let flash = FLASH.init(spin::Mutex::new(FlashStorage::new(peripherals.FLASH)));
     let shared_flash = SharedFlash::new(flash);
+
+    let mut config_store = ConfigStore::new(shared_flash);
+    let device_config = match config_store.load() {
+        Some(config) => {
+            println!("NVRAM: restored device config");
+            config
+        }
+        None => {
+            println!("NVRAM: no device config; using defaults");
+            Configuration::new()
+        }
+    };
+    let config_server: &'static ConfigServer =
+        CONFIG_SERVER.init(ConfigServer::new(device_config, config_store));
+    println!(
+        "CONFIG: scale {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} scan={}ms/{}ms refresh={}s",
+        device_config.scale_address[0],
+        device_config.scale_address[1],
+        device_config.scale_address[2],
+        device_config.scale_address[3],
+        device_config.scale_address[4],
+        device_config.scale_address[5],
+        device_config.ble_scan_interval_ms,
+        device_config.ble_scan_window_ms,
+        device_config.rereport_interval_secs,
+    );
+
     let mut ota_flash = OtaFlash::new(shared_flash);
     println!("Firmware: OTA file version {OTA_FILE_VERSION}");
     match ota_flash.confirm_booted_image() {
@@ -414,14 +414,14 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     let handler = (
         (BASIC, &IDENTIFY),
-        (&UPTIME, &SCALE),
+        (&SCALE, config_server),
         (&OTA, UnsupportedClusterResponder::new(&SERVED_CLUSTERS)),
     );
     let stack: &'static Stack = STACK.init(zigbee::Stack::new(mac, Delay, config, handler, storage));
 
     spawner.spawn(stack_task(stack).expect("spawn stack_task"));
     spawner.spawn(identify_task().expect("spawn identify_task"));
-    spawner.spawn(report_task(stack).expect("spawn report_task"));
+    spawner.spawn(report_task(stack, config_server).expect("spawn report_task"));
     spawner.spawn(ota_task(stack, &OTA, shared_flash).expect("spawn ota_task"));
 
     // Let Zigbee commissioning finish before starting BLE scanning: scanning
@@ -429,5 +429,5 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     stack.wait_until_joined().await;
     println!("Zigbee joined; starting BLE scale scan");
     Timer::after_secs(1).await;
-    scale_ble::run(ble_controller, &SCALE, scale_state, scale_store).await;
+    scale_ble::run(ble_controller, &SCALE, config_server, scale_state, scale_store).await;
 }

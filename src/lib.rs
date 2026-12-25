@@ -2,9 +2,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod config;
 pub mod measurement;
 pub mod ota;
 pub mod scale_cluster;
 pub mod scale_protocol;
-pub mod uptime;
-pub mod uptime_cluster;
