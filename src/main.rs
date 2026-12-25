@@ -9,6 +9,8 @@
 use core::ops::Range;
 
 mod scale_ble;
+mod ota_flash;
+mod ota_task;
 mod scale_store;
 mod shared_flash;
 
@@ -25,6 +27,9 @@ use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
 use medisana_bs_firmware::measurement::encode_measurement_payload;
+use medisana_bs_firmware::ota::OtaServer;
+use medisana_bs_firmware::ota::OTA_CLUSTER_ID;
+use medisana_bs_firmware::ota::OTA_FILE_VERSION;
 use medisana_bs_firmware::measurement::ScaleState;
 use medisana_bs_firmware::measurement::MAX_PERSON_ID;
 use medisana_bs_firmware::scale_cluster::encode_measurement_report;
@@ -65,6 +70,8 @@ use zigbee_cluster_library::sender::ZclSender;
 use zigbee_cluster_library::sender::ZclUnicast;
 use zigbee_cluster_library::server::UnsupportedClusterResponder;
 
+use crate::ota_flash::OtaFlash;
+use crate::ota_task::ota_task;
 use crate::scale_store::ScaleStore;
 use crate::shared_flash::SharedFlash;
 
@@ -103,8 +110,9 @@ const UPTIME_ENDPOINT: u8 = 1;
 /// Coordinator endpoint for reports.
 const COORDINATOR_ENDPOINT: u8 = 1;
 
-/// Polling end device: allocate an address, receiver off when idle.
-const CAPABILITY: u8 = 0x80;
+/// Mains-powered end device: allocate an address, mains powered, receiver on
+/// when idle (the radio is shared with BLE by the hardware coexistence).
+const CAPABILITY: u8 = 0x8c;
 
 /// Clusters served on [`UPTIME_ENDPOINT`].
 static INPUT_CLUSTERS: [u16; 4] = [
@@ -113,7 +121,16 @@ static INPUT_CLUSTERS: [u16; 4] = [
     UPTIME_CLUSTER_ID,
     SCALE_CLUSTER_ID,
 ];
-static OUTPUT_CLUSTERS: [u16; 0] = [];
+static OUTPUT_CLUSTERS: [u16; 1] = [OTA_CLUSTER_ID];
+// Clusters with a request handler, including the OTA client's inbound
+// response commands.
+static SERVED_CLUSTERS: [u16; 5] = [
+    basic::CLUSTER_ID,
+    identify::CLUSTER_ID,
+    UPTIME_CLUSTER_ID,
+    SCALE_CLUSTER_ID,
+    OTA_CLUSTER_ID,
+];
 
 /// Endpoints advertised to the network for service discovery.
 static ENDPOINTS: [SimpleDescriptor; 1] = [SimpleDescriptor {
@@ -128,7 +145,7 @@ static ENDPOINTS: [SimpleDescriptor; 1] = [SimpleDescriptor {
 
 static BASIC: BasicServer = BasicServer {
     zcl_version: 8,
-    application_version: 1,
+    application_version: OTA_FILE_VERSION as u8,
     stack_version: 0,
     hw_version: 1,
     manufacturer_name: "medisana-bs",
@@ -140,15 +157,14 @@ static BASIC: BasicServer = BasicServer {
 static IDENTIFY: IdentifyServer = IdentifyServer::new();
 static UPTIME: UptimeServer = UptimeServer::new();
 static SCALE: ScaleServer = ScaleServer::new();
+static OTA: OtaServer = OtaServer::new();
 
 type ZigbeeFlash = zigbee::storage::FlashStorage<BlockingAsync<SharedFlash>>;
 
 type Handler = (
-    BasicServer<'static>,
-    &'static IdentifyServer,
-    &'static UptimeServer,
-    &'static ScaleServer,
-    UnsupportedClusterResponder<'static>,
+    (BasicServer<'static>, &'static IdentifyServer),
+    (&'static UptimeServer, &'static ScaleServer),
+    (&'static OtaServer, UnsupportedClusterResponder<'static>),
 );
 
 type Stack = zigbee::Stack<'static, Ieee802154Driver<'static>, Delay, Handler, ZigbeeFlash>;
@@ -156,6 +172,10 @@ type Stack = zigbee::Stack<'static, Ieee802154Driver<'static>, Delay, Handler, Z
 static STACK: StaticCell<Stack> = StaticCell::new();
 
 static FLASH: StaticCell<spin::Mutex<FlashStorage<'static>>> = StaticCell::new();
+
+/// Set while an OTA image is downloading so the BLE scanner yields the radio.
+pub(crate) static OTA_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 fn stack_config() -> StackConfig<'static> {
     StackConfig::new(
@@ -219,7 +239,8 @@ async fn identify_task() {
     }
 }
 
-/// Reports uptime every 10 seconds and forwards scale measurements.
+/// Reports uptime every 10 seconds and forwards scale measurements. The last
+/// stored measurement of every person is also re-reported once per hour.
 #[embassy_executor::task]
 async fn report_task(stack: &'static Stack) {
     stack.wait_until_joined().await;
@@ -229,6 +250,9 @@ async fn report_task(stack: &'static Stack) {
     let mut measurement_sequence: u8 = 0;
     let mut uptime_sequence: u8 = 0;
     let mut last_time_sync_generation: usize = 0;
+    let mut last_measurement_refresh_seconds = esp_hal::time::Instant::now()
+        .duration_since_epoch()
+        .as_secs() as u32;
 
     loop {
         Timer::after_secs(1).await;
@@ -236,6 +260,12 @@ async fn report_task(stack: &'static Stack) {
         let now_seconds = esp_hal::time::Instant::now()
             .duration_since_epoch()
             .as_secs() as u32;
+
+        if now_seconds.wrapping_sub(last_measurement_refresh_seconds) >= 3600 {
+            last_measurement_refresh_seconds = now_seconds;
+            let queued = SCALE.requeue_measurements();
+            println!("Measurements: queued {queued} stored person record(s) for hourly refresh");
+        }
 
         let time_sync_generation = SCALE.time_sync_generation();
         if time_sync_generation != last_time_sync_generation {
@@ -324,6 +354,16 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     let flash = FLASH.init(spin::Mutex::new(FlashStorage::new(peripherals.FLASH)));
     let shared_flash = SharedFlash::new(flash);
+    let mut ota_flash = OtaFlash::new(shared_flash);
+    println!("Firmware: OTA file version {OTA_FILE_VERSION}");
+    match ota_flash.confirm_booted_image() {
+        Ok((Some(slot), true)) => {
+            println!("OTA: running from ota_{slot}; marked image valid");
+        }
+        Ok((Some(slot), false)) => println!("OTA: running from ota_{slot}"),
+        Ok((None, _)) => println!("OTA: running from factory image"),
+        Err(error) => println!("OTA: boot image confirmation failed: {error:?}"),
+    }
     let storage = zigbee::storage::FlashStorage::new(
         BlockingAsync::new(shared_flash),
         ZIGBEE_FLASH_RANGE,
@@ -373,17 +413,16 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let ble_controller = scale_ble::new_controller(ble_connector);
 
     let handler = (
-        BASIC,
-        &IDENTIFY,
-        &UPTIME,
-        &SCALE,
-        UnsupportedClusterResponder::new(&INPUT_CLUSTERS),
+        (BASIC, &IDENTIFY),
+        (&UPTIME, &SCALE),
+        (&OTA, UnsupportedClusterResponder::new(&SERVED_CLUSTERS)),
     );
     let stack: &'static Stack = STACK.init(zigbee::Stack::new(mac, Delay, config, handler, storage));
 
     spawner.spawn(stack_task(stack).expect("spawn stack_task"));
     spawner.spawn(identify_task().expect("spawn identify_task"));
     spawner.spawn(report_task(stack).expect("spawn report_task"));
+    spawner.spawn(ota_task(stack, &OTA, shared_flash).expect("spawn ota_task"));
 
     // Let Zigbee commissioning finish before starting BLE scanning: scanning
     // while an end device is joining is the least stable coexistence case.

@@ -11,6 +11,10 @@ Current state:
   adjust `CHANNELS` in `src/main.rs` to match your network. Scanning all
   channels with `SCAN_DURATION = 1` still returned 34 beacons and overflowed the
   16-entry neighbour table in the pinned `zigbee-rs` revision.
+- Runs as a mains-powered end device with receiver on when idle
+  (`CAPABILITY = 0x8C`). Zigbee2MQTT commands and OTA blocks are delivered
+  directly instead of waiting for parent polls; the `zigbee-rs` stack still
+  handles network/key persistence and link maintenance.
 - Exposes a manufacturer-specific `Uptime` cluster (`0xFC00`, placeholder
   manufacturer code `0x1234`) with `UptimeSeconds` (`0x0000`, `uint32`,
   read-only/reportable), reported every 10 seconds.
@@ -30,14 +34,24 @@ Current state:
     Zigbee2MQTT writes this on configure and whenever the device announces
     itself. Measurements are retried until Zigbee confirms delivery.
 - Uses a passive, low-duty BLE scan (10%) so BLE and Zigbee share the
-  ESP32-H2 radio without starving the Zigbee parent link.
+  ESP32-H2 radio. The scan is paused while an OTA image downloads so the
+  Zigbee transfer gets the radio.
 - Persists the merged state (profile, weight, body values and timestamps) for
   all eight persons in internal flash, in two alternating 4 KiB sectors
   (`0x3f4000..0x3f6000`) protected by a sequence number and CRC32. On boot the
   newest valid snapshot is restored, its non-empty persons are queued for
   Zigbee reporting, and later scale samples merge with the restored state. A
   power loss during a save falls back to the previous slot. The flash mutex is
-  shared with the Zigbee persistence region (`0x3f0000..0x3f4000`).
+  shared with the Zigbee persistence region (`0x3f0000..0x3f4000`). The last
+  stored snapshot of every person with data is also re-reported once per hour.
+- Supports Zigbee OTA firmware updates as a standard OTA client (`0x0019`).
+  It uses Image Page Requests (400-byte pages with 50-byte blocks) so page
+  downloads are not limited to one block per request. The partition table
+  (`partitions.csv`) has `otadata`, `factory`, `ota_0` and `ota_1` slots of
+  1.25 MiB each while keeping the NVRAM sectors at `0x3f0000..0x3f6000`.
+  Images are served by Zigbee2MQTT; the firmware validates the received ESP
+  image (SHA-256) before activating the inactive slot and confirming it as
+  valid on boot.
 
 The project is pinned to `zigbee-rs` revision `3b0baa8` and uses a nightly
 toolchain because its `esp-hal`/`esp-radio` dependencies require nightly.
@@ -59,12 +73,69 @@ the converter.
 
 Prerequisites: Rust nightly with `rust-src`, the `riscv32imac-unknown-none-elf`
 target, and `espflash`. The checked-in `rust-toolchain.toml` and `.cargo/config.toml`
-set these up when using rustup.
+set these up when using rustup. `.cargo/config.toml` also sets `ESP_LOG=info`
+so the Zigbee stack's verbose trace logging stays off; override `ESP_LOG` for
+diagnostics.
 
 ```sh
 cargo build --release --features firmware
 cargo run --release --features firmware
 ```
+
+`cargo run` uses `partitions.csv` and flashes the `factory` app. For a manual
+flash or first migration to the OTA partition layout:
+
+```sh
+espflash flash --chip esp32h2 --port /dev/ttyACM0 \
+  --partition-table partitions.csv --target-app-partition factory \
+  target/riscv32imac-unknown-none-elf/release/medisana-bs-firmware
+```
+
+After flashing the factory image over a device that previously booted an OTA
+slot, clear the OTA data partition so the factory slot is selected:
+`espflash erase-region --chip esp32h2 --port /dev/ttyACM0 0x10000 0x2000`.
+The NVRAM sectors at `0x3f0000..0x3f6000` are outside the app partitions and
+survive these flashes.
+
+## OTA firmware updates
+
+The converter enables Zigbee2MQTT OTA support (`ota: true`). Build a new
+firmware with an incremented file version:
+
+```sh
+OTA_FILE_VERSION=2 cargo build --release --features firmware
+./scripts/build-ota-image.py \
+  --elf target/riscv32imac-unknown-none-elf/release/medisana-bs-firmware \
+  --version 2 --output ota/medisana-bs-rust-h2_v2.zigbee --index ota/index.json
+```
+
+Copy the `.zigbee` image and `index.json` into Zigbee2MQTT's `data/ota/`
+directory and configure Zigbee2MQTT:
+
+```yaml
+ota:
+  zigbee_ota_override_index_location: ota/index.json
+  # Optional: lower the default 250 ms delay between block responses.
+  # 1-10 ms works well; the Zigbee link itself still paces individual blocks.
+  image_block_response_delay: 10
+```
+
+Restart Zigbee2MQTT; the update becomes available for the device and can be
+started from the frontend/Home Assistant or with:
+
+```sh
+mosquitto_pub -h <broker> -u <user> -P <password> \
+  -t zigbee2mqtt/bridge/request/device/ota_update/update \
+  -m '{"id":"0x1051dbfffe686391","image_block_response_delay":1}'
+```
+
+The H2 advertises the OTA client cluster in its output cluster list. While an
+OTA image downloads it pauses the BLE scan, writes only the UpgradeImage
+payload to the inactive `ota_*` slot, validates the ESP image SHA-256 hash,
+sends Upgrade End Request, writes the `otadata` selection, reboots into the new
+slot and marks it valid. The factory slot remains available as a fallback.
+Larger blocks (60+ bytes) were not beneficial on the test network: frame loss
+increased enough to cancel out the larger payload.
 
 Host-side tests for the pure logic (override the embedded target/build-std
 settings from `.cargo/config.toml`):

@@ -13,14 +13,22 @@
 
 ## Zigbee
 
-- Join an existing Zigbee network as an end device and manage parent polling
-  and persistence through the pinned `zigbee-rs` revision.
+- Join an existing Zigbee network as a mains-powered end device with receiver
+  on when idle, using the pinned `zigbee-rs` revision for network operation
+  and persistence.
 - Expose manufacturer-specific clusters with manufacturer code `0x1234`:
   - `0xFC00` `Uptime`: `UptimeSeconds` (`0x0000`, `uint32`), reported every
     10 seconds.
   - `0xFC01` `MedisanaScale`: `LatestMeasurement` (`0x0000`, octet string) and
     writable `UnixTime` (`0x0001`, `uint32`).
 - Retry failed measurement reports until the coordinator confirms delivery.
+- Support Zigbee OTA Upgrade (`0x0019`) as a client on the coordinator network:
+  expose it in the output cluster list, request/accept image pages with
+  multiple blocks per page, validate the ESP image before activation and write
+  the otadata selection.
+- Use a partition table with `otadata`, `factory`, `ota_0` and `ota_1`, while
+  preserving the Zigbee and scale NVRAM sectors at `0x3f0000..0x3f6000`.
+- Pause BLE scanning while an OTA download is active to avoid radio contention.
 
 ## Persons, measurements and persistence
 
@@ -33,6 +41,8 @@
   region (`0x3f0000..0x3f4000`).
 - Restore the newest valid snapshot on boot and republish stored person
   measurements after rejoin.
+- Re-report the last stored measurement of every person with data once per
+  hour.
 - The ESP32-H2 has no battery-backed wall clock; Zigbee2MQTT supplies `UnixTime`
   on configure and device announce.
 
@@ -44,6 +54,8 @@
 - Person display names are configured in `PERSON_NAMES` in the converter.
 - All Home Assistant entities must have explicit names, including exposes with
   a `device_class`.
+- Advertise OTA support in the converter and provide a local OTA index/image
+  build script (`scripts/build-ota-image.py`).
 
 ## Development
 

@@ -215,6 +215,7 @@ export default {
     model: 'medisana-bs-rust-h2',
     vendor: 'Medisana',
     description: 'Zigbee scale bridge (ESP32-H2 Rust firmware)',
+    ota: true,
     extend: [
         m.deviceAddCustomCluster(UPTIME_CLUSTER, {
             name: UPTIME_CLUSTER,

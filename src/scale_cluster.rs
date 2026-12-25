@@ -137,6 +137,20 @@ impl ScaleServer {
         None
     }
 
+    /// Mark the last published snapshot of every person with data as
+    /// pending again so it is reported in the next periodic refresh.
+    pub fn requeue_measurements(&self) -> usize {
+        let mut state = self.measurement.lock();
+        let mut queued = 0;
+        for slot in state.people.iter_mut() {
+            if slot.has_payload {
+                slot.pending_version = slot.pending_version.wrapping_add(1);
+                queued += 1;
+            }
+        }
+        queued
+    }
+
     /// Acknowledge that `version` for `person` was accepted by the coordinator.
     pub fn mark_measurement_reported(&self, person: u8, version: u32) {
         let Some(index) = person
@@ -424,4 +438,42 @@ mod tests {
         server.latch_time_sync(2, 200);
         assert_eq!(server.unix_time(205), Some(1_800_000_006));
     }
+    #[test]
+    fn requeues_stored_people_for_periodic_refresh() {
+        let server = ScaleServer::new();
+        let mut person_1 = [0u8; MEASUREMENT_PAYLOAD_LEN];
+        person_1[1] = 1;
+        let mut person_5 = [0u8; MEASUREMENT_PAYLOAD_LEN];
+        person_5[1] = 5;
+        server.publish_measurement(&person_1);
+        server.publish_measurement(&person_5);
+
+        for expected in [1, 5] {
+            let (person, version, _) = server.pending_measurement().unwrap();
+            assert_eq!(person, expected);
+            server.mark_measurement_reported(person, version);
+        }
+        assert_eq!(server.pending_measurement(), None);
+
+        assert_eq!(server.requeue_measurements(), 2);
+        let mut seen = [false; 2];
+        for _ in 0..2 {
+            let (person, version, payload) = server.pending_measurement().unwrap();
+            match person {
+                1 => {
+                    assert_eq!(payload, person_1);
+                    seen[0] = true;
+                }
+                5 => {
+                    assert_eq!(payload, person_5);
+                    seen[1] = true;
+                }
+                _ => panic!("unexpected person"),
+            }
+            server.mark_measurement_reported(person, version);
+        }
+        assert!(seen[0] && seen[1]);
+        assert_eq!(server.pending_measurement(), None);
+    }
+
 }

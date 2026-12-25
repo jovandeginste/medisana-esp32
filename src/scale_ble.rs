@@ -1,6 +1,8 @@
 //! BLE central that talks the Medisana BS410 protocol and publishes merged
 //! measurements to the Zigbee cluster server.
 
+use core::sync::atomic::Ordering;
+
 use embassy_futures::join::join;
 use embassy_futures::select::select;
 use embassy_futures::select::Either;
@@ -83,6 +85,14 @@ pub async fn run(
         println!("BLE: target {} ({:?})", target, target.kind);
 
         loop {
+            if crate::OTA_ACTIVE.load(Ordering::Relaxed) {
+                println!("BLE: scale scanning paused for OTA");
+                while crate::OTA_ACTIVE.load(Ordering::Relaxed) {
+                    Timer::after_millis(200).await;
+                }
+                println!("BLE: scale scanning resumed");
+            }
+
             println!("BLE: scanning for scale {} ({:?})...", target, target.kind);
 
             let config = ConnectConfig {
@@ -98,16 +108,26 @@ pub async fn run(
                 },
             };
 
-            let connection = match with_timeout(CONNECT_TIMEOUT, central.connect(&config)).await {
-                Ok(Ok(conn)) => conn,
-                Ok(Err(error)) => {
+            let scan = with_timeout(CONNECT_TIMEOUT, central.connect(&config));
+            let ota_started = async {
+                while !crate::OTA_ACTIVE.load(Ordering::Relaxed) {
+                    Timer::after_millis(100).await;
+                }
+            };
+            let connection = match select(scan, ota_started).await {
+                Either::First(Ok(Ok(conn))) => conn,
+                Either::First(Ok(Err(error))) => {
                     println!("BLE: connect failed: {:?}", error);
                     Timer::after_secs(2).await;
                     continue;
                 }
-                Err(_) => {
+                Either::First(Err(_)) => {
                     println!("BLE: scale not found in scan window");
                     Timer::after_secs(2).await;
+                    continue;
+                }
+                Either::Second(()) => {
+                    println!("BLE: scale scan interrupted for OTA");
                     continue;
                 }
             };
