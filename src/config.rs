@@ -18,6 +18,8 @@ pub const DEFAULT_BLE_SCAN_INTERVAL_MS: u16 = 100;
 pub const DEFAULT_BLE_SCAN_WINDOW_MS: u16 = 10;
 pub const MIN_BLE_SCAN_INTERVAL_MS: u16 = 10;
 pub const MAX_BLE_SCAN_INTERVAL_MS: u16 = 10_000;
+/// Smallest scan window usable by the BLE HCI (0.0004 s / 0.625 ms = 4).
+pub const MIN_BLE_SCAN_WINDOW_MS: u16 = 3;
 
 /// Default interval for re-reporting stored measurements, in seconds.
 pub const DEFAULT_REREPORT_INTERVAL_SECS: u32 = 3600;
@@ -78,7 +80,7 @@ impl DeviceConfig {
             && self.scale_address != [0xFF; 6]
             && (MIN_BLE_SCAN_INTERVAL_MS..=MAX_BLE_SCAN_INTERVAL_MS)
                 .contains(&self.ble_scan_interval_ms)
-            && self.ble_scan_window_ms >= 1
+            && self.ble_scan_window_ms >= MIN_BLE_SCAN_WINDOW_MS
             && self.ble_scan_window_ms <= self.ble_scan_interval_ms
             && self.rereport_interval_secs <= MAX_REREPORT_INTERVAL_SECS
             && self.person_names.iter().zip(self.person_name_lens).all(
@@ -135,7 +137,7 @@ impl DeviceConfig {
     }
 
     pub fn set_ble_scan_window_ms(&mut self, window_ms: u16) -> bool {
-        if window_ms == 0 || window_ms > MAX_BLE_SCAN_INTERVAL_MS {
+        if !(MIN_BLE_SCAN_WINDOW_MS..=MAX_BLE_SCAN_INTERVAL_MS).contains(&window_ms) {
             return false;
         }
         self.ble_scan_window_ms = window_ms;
@@ -295,6 +297,7 @@ mod tests {
         assert!(config.is_valid());
         assert!(!config.set_ble_scan_interval_ms(MAX_BLE_SCAN_INTERVAL_MS + 1));
         assert!(!config.set_ble_scan_window_ms(0));
+        assert!(!config.set_ble_scan_window_ms(MIN_BLE_SCAN_WINDOW_MS - 1));
         assert!(!config.set_rereport_interval_secs(MAX_REREPORT_INTERVAL_SECS + 1));
     }
 

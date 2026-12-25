@@ -148,9 +148,9 @@ function buildConfigExposes() {
         exposesLib.presets
             .numeric('ble_scan_window_ms', exposesLib.access.STATE_SET)
             .withLabel('BLE scan window')
-            .withDescription('Passive BLE scan window in milliseconds')
+            .withDescription('Passive BLE scan window in milliseconds (3-10000)')
             .withUnit('ms')
-            .withValueMin(1)
+            .withValueMin(3)
             .withValueMax(10000)
             .withValueStep(1)
             .withCategory('config'),
@@ -323,7 +323,7 @@ const configAndClockExtend = {
 
 const CONFIG_NUMERIC_KEYS = {
     ble_scan_interval_ms: {attribute: 'bleScanIntervalMs', min: 10, max: 10000},
-    ble_scan_window_ms: {attribute: 'bleScanWindowMs', min: 1, max: 10000},
+    ble_scan_window_ms: {attribute: 'bleScanWindowMs', min: 3, max: 10000},
     rereport_interval_s: {attribute: 'rereportIntervalS', min: 0, max: 86400},
 };
 

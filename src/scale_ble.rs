@@ -66,7 +66,8 @@ fn target_address(scale_address: [u8; 6]) -> Address {
 /// How long to listen for scale notifications per connection.
 const SUBSCRIBE_TIME: Duration = Duration::from_secs(30);
 
-/// Timeout for connecting to the scale.
+/// Timeout for connecting to the scale (covers several scan windows at the
+/// maximum configured 10 s interval).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Drive the BLE host and the scale polling loop forever.
@@ -102,7 +103,10 @@ pub async fn run(
             let cfg = config_server.config();
             let target = target_address(cfg.scale_address);
             let filter = [target];
-            println!("BLE: scanning for scale {} ({:?})...", target, target.kind);
+            println!(
+                "BLE: scanning for scale {} ({:?}) every {}ms/{}ms...",
+                target, target.kind, cfg.ble_scan_interval_ms, cfg.ble_scan_window_ms
+            );
 
             let connect_config = ConnectConfig {
                 connect_params: RequestedConnParams::default(),

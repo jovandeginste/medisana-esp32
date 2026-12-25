@@ -38,7 +38,8 @@ Current state:
   manufacturer code `0x1234`) with read/write attributes for:
   - `ScaleAddress` (`0x0000`, 6-byte octet string): BLE public address of the
     scale.
-  - `BleScanIntervalMs` / `BleScanWindowMs` (`0x0001`/`0x0002`, `uint16`).
+  - `BleScanIntervalMs` / `BleScanWindowMs` (`0x0001`/`0x0002`, `uint16`,
+    10-10000 ms interval and 3-10000 ms window).
   - `RereportIntervalS` (`0x0003`, `uint32`): periodic refresh interval for
     stored measurements; `0` disables it.
   - `Person1Name`..`Person8Name` (`0x0010`..`0x0017`, character strings, up to
